@@ -1313,8 +1313,19 @@ pub async fn nfsproc3_write(
         }
     };
 
-    // Check write permission
-    if !permissions::can_write(&context.auth, &attr) {
+    // Check write permission.
+    // Owner and root bypass the mode-bit check. NFS v3 is stateless, so when
+    // a client does open(O_CREAT, 0444) → write → close, the WRITE RPC
+    // arrives after CREATE has already set the file mode to 0444. A strict
+    // mode-bit check would reject the write, breaking programs like git that
+    // create immutable files (loose objects) with this pattern.
+    // In POSIX, the owner can always chmod to restore write permission, so
+    // the mode-bit restriction is not enforceable against the owner anyway.
+    // This matches fixes applied in nfs-ganesha and mergerfs for the same
+    // issue (see nfs-ganesha#262, mergerfs#626).
+    if !permissions::is_owner(&context.auth, &attr)
+        && !permissions::can_write(&context.auth, &attr)
+    {
         debug!("write permission denied for uid={}", context.auth.uid);
         let pre_obj_attr = nfs::pre_op_attr::attributes(nfs::wcc_attr {
             size: attr.size,

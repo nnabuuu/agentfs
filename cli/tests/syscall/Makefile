@@ -24,7 +24,8 @@ SRCS = main.c \
        test-mkfifo.c \
        test-copyup-permissions.c \
        test-open-readonly.c \
-       test-create-existing.c
+       test-create-existing.c \
+       test-write-readonly-new.c
 
 # Object files
 OBJS = $(SRCS:.c=.o)
