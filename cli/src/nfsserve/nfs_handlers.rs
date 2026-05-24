@@ -1023,6 +1023,12 @@ pub async fn nfsproc3_readdirplus(
             // we count dir_count seperately as it is just a subset of fields
             let mut accumulated_dircount: usize = 0;
             let mut all_entries_written = true;
+            // AppleDouble bookkeeping: detect the pathological "VFS returned a
+            // non-final page that was entirely AD-filtered" case, which would
+            // otherwise force the client to re-request with the same cookie
+            // and loop forever. Counts are over the VFS page only.
+            let mut total_seen = 0usize;
+            let mut filtered = 0usize;
 
             // this is a wrapper around a writer that also just counts the number of bytes
             // written
@@ -1033,9 +1039,11 @@ pub async fn nfsproc3_readdirplus(
             dir_attr.serialize(&mut counting_output)?;
             dirversion.serialize(&mut counting_output)?;
             for entry in result.entries {
+                total_seen += 1;
                 // AppleDouble drop: never advertise `._foo` / .DS_Store
                 if appledouble::enabled() && appledouble::is_ad_name(entry.name.as_ref()) {
                     trace!("  -- skip AD entry {:?}", entry.name);
+                    filtered += 1;
                     continue;
                 }
                 let obj_attr = entry.attr;
@@ -1085,10 +1093,22 @@ pub async fn nfsproc3_readdirplus(
             false.serialize(&mut counting_output)?;
             // eof flag is only valid here if we wrote everything
             if all_entries_written {
-                debug!("  -- readdir eof {:?}", result.end);
-                result.end.serialize(&mut counting_output)?;
+                // AppleDouble guard: if the VFS returned a non-final page whose
+                // entries were all filtered out, advertising eof=false would
+                // cause the client to retry with the same cookie → infinite
+                // loop. Force eof=true to break it; the client's next full
+                // readdir from scratch will surface any entries past this
+                // AD-only page.
+                let eof = if ctr == 0 && total_seen > 0 && filtered == total_seen && !result.end {
+                    debug!("  -- readdirplus AD-only page, forcing eof=true (would loop otherwise)");
+                    true
+                } else {
+                    result.end
+                };
+                debug!("  -- readdirplus eof {:?}", eof);
+                eof.serialize(&mut counting_output)?;
             } else {
-                debug!("  -- readdir eof {:?}", false);
+                debug!("  -- readdirplus eof {:?}", false);
                 false.serialize(&mut counting_output)?;
             }
             debug!(
@@ -1176,6 +1196,9 @@ pub async fn nfsproc3_readdir(
             // we count dir_count seperately as it is just a subset of fields
             let mut accumulated_dircount: usize = 0;
             let mut all_entries_written = true;
+            // AppleDouble bookkeeping — see readdirplus for rationale.
+            let mut total_seen = 0usize;
+            let mut filtered = 0usize;
 
             // this is a wrapper around a writer that also just counts the number of bytes
             // written
@@ -1186,9 +1209,11 @@ pub async fn nfsproc3_readdir(
             dir_attr.serialize(&mut counting_output)?;
             dirversion.serialize(&mut counting_output)?;
             for entry in result.entries {
+                total_seen += 1;
                 // AppleDouble drop: never advertise `._foo` / .DS_Store
                 if appledouble::enabled() && appledouble::is_ad_name(entry.name.as_ref()) {
                     trace!("  -- skip AD entry {:?}", entry.name);
+                    filtered += 1;
                     continue;
                 }
                 let entry = entry3 {
@@ -1230,8 +1255,15 @@ pub async fn nfsproc3_readdir(
             false.serialize(&mut counting_output)?;
             // eof flag is only valid here if we wrote everything
             if all_entries_written {
-                debug!("  -- readdir eof {:?}", result.end);
-                result.end.serialize(&mut counting_output)?;
+                // AppleDouble guard — see readdirplus eof block for rationale.
+                let eof = if ctr == 0 && total_seen > 0 && filtered == total_seen && !result.end {
+                    debug!("  -- readdir AD-only page, forcing eof=true (would loop otherwise)");
+                    true
+                } else {
+                    result.end
+                };
+                debug!("  -- readdir eof {:?}", eof);
+                eof.serialize(&mut counting_output)?;
             } else {
                 debug!("  -- readdir eof {:?}", false);
                 false.serialize(&mut counting_output)?;
@@ -1520,6 +1552,15 @@ pub async fn nfsproc3_create(
     createhow.deserialize(input)?;
 
     debug!("nfsproc3_create({:?}, {:?}, {:?}) ", xid, dirops, createhow);
+
+    // Synthetic AppleDouble fh is not a directory — reject as NOTDIR.
+    // (e.g. macOS Finder occasionally tries nested `__MACOSX/._bar` paths.)
+    if appledouble::is_synthetic_fh(&dirops.dir) {
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_NOTDIR.serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
+        return Ok(());
+    }
 
     // find the directory we are supposed to create the
     // new file in
@@ -2177,17 +2218,41 @@ pub async fn nfsproc3_rename(
         xid, fromdirops, todirops
     );
 
-    // AppleDouble drop: any rename involving a sidecar name is a no-op success.
-    // Real sidecars don't exist on disk, so rename has nothing to do.
-    if appledouble::enabled()
-        && (appledouble::is_ad_name(fromdirops.name.as_ref())
-            || appledouble::is_ad_name(todirops.name.as_ref()))
-    {
-        make_success_reply(xid).serialize(output)?;
-        nfs::nfsstat3::NFS3_OK.serialize(output)?;
-        nfs::wcc_data::default().serialize(output)?;
-        nfs::wcc_data::default().serialize(output)?;
-        return Ok(());
+    // AppleDouble drop handling — care needed to avoid silent data loss:
+    //  - AD → AD:    no-op success (both names are virtual sidecars)
+    //  - AD → real:  NOENT (the source sidecar doesn't exist in our view)
+    //  - real → AD:  PERM  (refuse — silently consuming a real file into the
+    //                       AD void would destroy data, e.g. `git mv foo ._bar`)
+    //  - real → real: fall through to the normal handler
+    if appledouble::enabled() {
+        let from_ad = appledouble::is_ad_name(fromdirops.name.as_ref());
+        let to_ad = appledouble::is_ad_name(todirops.name.as_ref());
+        match (from_ad, to_ad) {
+            (true, true) => {
+                make_success_reply(xid).serialize(output)?;
+                nfs::nfsstat3::NFS3_OK.serialize(output)?;
+                nfs::wcc_data::default().serialize(output)?;
+                nfs::wcc_data::default().serialize(output)?;
+                return Ok(());
+            }
+            (true, false) => {
+                make_success_reply(xid).serialize(output)?;
+                nfs::nfsstat3::NFS3ERR_NOENT.serialize(output)?;
+                nfs::wcc_data::default().serialize(output)?;
+                nfs::wcc_data::default().serialize(output)?;
+                return Ok(());
+            }
+            (false, true) => {
+                // Refuse — letting this through would silently delete the
+                // source (since CREATE on `._bar` returns a void handle).
+                make_success_reply(xid).serialize(output)?;
+                nfs::nfsstat3::NFS3ERR_PERM.serialize(output)?;
+                nfs::wcc_data::default().serialize(output)?;
+                nfs::wcc_data::default().serialize(output)?;
+                return Ok(());
+            }
+            (false, false) => { /* normal handler */ }
+        }
     }
 
     // find the from directory

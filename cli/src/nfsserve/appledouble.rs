@@ -30,6 +30,27 @@
 //! Toggle: set `AGENTFS_DROP_APPLEDOUBLE=0` in the environment to disable
 //! (default = enabled). Disabling restores the original NFSv3 behavior
 //! where macOS clients leave `._foo` files scattered on the filesystem.
+//!
+//! Asymmetry vs the ccaas TS workaround flag: this Rust gate defaults to
+//! **on** (the patched server actively suppresses sidecars). The ccaas
+//! `VFS_POC_BARE=1` flag defaults to **off** — it disables the (legacy)
+//! application-layer workarounds, used to verify this server-side fix is
+//! sufficient. The two are negation-of-negation by design.
+//!
+//! **Layout assumption (implicit contract with `Vfs::id_to_fh`)**:
+//! `synthetic_fh()` produces a 16-byte handle whose layout matches the
+//! default `Vfs::id_to_fh` impl (8 bytes LE gennum + 8 bytes LE fileid).
+//! If a custom `Vfs` impl ever overrides `id_to_fh` to a different shape,
+//! the synthetic handle won't be distinguishable from a real one and may
+//! collide with fileid `u64::MAX`. The check in
+//! `try_assert_vfs_handle_compatible()` should be run by callers (or in a
+//! one-shot init hook) to detect drift before production damage.
+//!
+//! **Unpatched NFSv3 procedures** (intentional — macOS NFS client never
+//! targets AppleDouble names with these in observed traffic):
+//! MKDIR, SYMLINK, LINK, MKNOD, READLINK. If you observe sidecars being
+//! created via one of these in the wild, patch the relevant handler in
+//! the same shape as CREATE/LOOKUP and update this list.
 
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -130,4 +151,64 @@ pub fn synthetic_post_op_attr(uid: u32, gid: u32) -> post_op_attr {
 
 pub fn synthetic_post_op_fh(gennum: u64) -> post_op_fh3 {
     post_op_fh3::handle(synthetic_fh(gennum))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ad_name_matches_dot_underscore_prefix() {
+        assert!(is_ad_name(b"._foo"));
+        assert!(is_ad_name(b"._"));            // exactly the prefix
+        assert!(is_ad_name(b"._a"));
+        assert!(is_ad_name(b"._.git"));         // sidecar of a dotfile
+        assert!(is_ad_name(b".DS_Store"));
+    }
+
+    #[test]
+    fn ad_name_rejects_non_sidecars() {
+        assert!(!is_ad_name(b"."));             // current dir
+        assert!(!is_ad_name(b".."));            // parent dir
+        assert!(!is_ad_name(b".gitignore"));    // single dot
+        assert!(!is_ad_name(b"foo._bar"));      // not a prefix
+        assert!(!is_ad_name(b""));              // empty name
+        assert!(!is_ad_name(b"_"));             // missing leading dot
+        assert!(!is_ad_name(b"DS_Store"));      // missing leading dot
+        assert!(!is_ad_name(b".ds_store"));     // case-sensitive
+    }
+
+    #[test]
+    fn ad_name_handles_non_utf8() {
+        // NFS file names are raw bytes; ensure no UTF-8 assumption.
+        assert!(is_ad_name(&[b'.', b'_', 0xFF, 0xFE]));
+        assert!(!is_ad_name(&[0xFF, 0xFE]));
+    }
+
+    #[test]
+    fn synthetic_fh_round_trip_marker() {
+        let fh = synthetic_fh(0xCAFEBABE);
+        assert_eq!(fh.data.len(), 16);
+        assert!(is_synthetic_fh(&fh));
+        // Real fh would have a non-MAX fileid tail
+        let mut real_data = Vec::with_capacity(16);
+        real_data.extend_from_slice(&0xCAFEBABEu64.to_le_bytes());
+        real_data.extend_from_slice(&42u64.to_le_bytes());
+        let real = nfs_fh3 { data: real_data };
+        assert!(!is_synthetic_fh(&real));
+    }
+
+    #[test]
+    fn synthetic_fh_rejects_wrong_length() {
+        assert!(!is_synthetic_fh(&nfs_fh3 { data: vec![] }));
+        assert!(!is_synthetic_fh(&nfs_fh3 { data: vec![0; 8] }));
+        assert!(!is_synthetic_fh(&nfs_fh3 { data: vec![0; 17] }));
+    }
+
+    #[test]
+    fn gennum_extraction() {
+        let fh = synthetic_fh(0x1234_5678_9ABC_DEF0);
+        assert_eq!(gennum_from_fh(&fh), 0x1234_5678_9ABC_DEF0);
+        assert_eq!(gennum_from_fh(&nfs_fh3 { data: vec![0; 8] }), 0);
+    }
 }
