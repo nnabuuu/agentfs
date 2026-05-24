@@ -1,5 +1,6 @@
 #![allow(clippy::upper_case_acronyms)]
 #![allow(dead_code)]
+use super::appledouble;
 use super::context::RPCContext;
 use super::nfs;
 use super::permissions;
@@ -204,6 +205,14 @@ pub async fn nfsproc3_getattr(
     handle.deserialize(input)?;
     debug!("nfsproc3_getattr({:?},{:?}) ", xid, handle);
 
+    // AppleDouble drop: synthetic fh → empty 0-byte file attrs
+    if appledouble::is_synthetic_fh(&handle) {
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3_OK.serialize(output)?;
+        appledouble::synthetic_attr(context.auth.uid, context.auth.gid).serialize(output)?;
+        return Ok(());
+    }
+
     let id = context.vfs.fh_to_id(&handle);
     // fail if unable to convert file handle
     if let Err(stat) = id {
@@ -296,6 +305,18 @@ pub async fn nfsproc3_lookup(
     }
 
     let dir_attr = nfs::post_op_attr::attributes(dir_attr_full);
+
+    // AppleDouble drop: pretend `._foo` and `.DS_Store` don't exist. macOS
+    // xattr-fallback paths interpret NOENT as "no such xattr" and surface
+    // standard ENOATTR to userspace — no error cascade.
+    if appledouble::enabled() && appledouble::is_ad_name(dirops.name.as_ref()) {
+        debug!("lookup AD-drop {:?}({:?}) → NOENT", xid, dirops.name);
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_NOENT.serialize(output)?;
+        dir_attr.serialize(output)?;
+        return Ok(());
+    }
+
     match context.vfs.lookup(dirid, &dirops.name).await {
         Ok(fid) => {
             let obj_attr = match context.vfs.getattr(fid).await {
@@ -374,6 +395,16 @@ pub async fn nfsproc3_read(
     let mut args = READ3args::default();
     args.deserialize(input)?;
     debug!("nfsproc3_read({:?},{:?}) ", xid, args);
+
+    // AppleDouble drop: synthetic fh → empty data, EOF immediately
+    if appledouble::is_synthetic_fh(&args.file) {
+        let obj_attr = appledouble::synthetic_post_op_attr(context.auth.uid, context.auth.gid);
+        let res = READ3resok { file_attributes: obj_attr, count: 0, eof: true, data: Vec::new() };
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3_OK.serialize(output)?;
+        res.serialize(output)?;
+        return Ok(());
+    }
 
     let id = context.vfs.fh_to_id(&args.file);
     if let Err(stat) = id {
@@ -542,6 +573,15 @@ pub async fn nfsproc3_access(
         "nfsproc3_access({:?},{:?},{:?})",
         xid, handle, requested_access
     );
+
+    // AppleDouble drop: synthetic fh — grant whatever access was asked for
+    if appledouble::is_synthetic_fh(&handle) {
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3_OK.serialize(output)?;
+        appledouble::synthetic_post_op_attr(context.auth.uid, context.auth.gid).serialize(output)?;
+        requested_access.serialize(output)?;
+        return Ok(());
+    }
 
     let id = context.vfs.fh_to_id(&handle);
     // fail if unable to convert file handle
@@ -993,6 +1033,11 @@ pub async fn nfsproc3_readdirplus(
             dir_attr.serialize(&mut counting_output)?;
             dirversion.serialize(&mut counting_output)?;
             for entry in result.entries {
+                // AppleDouble drop: never advertise `._foo` / .DS_Store
+                if appledouble::enabled() && appledouble::is_ad_name(entry.name.as_ref()) {
+                    trace!("  -- skip AD entry {:?}", entry.name);
+                    continue;
+                }
                 let obj_attr = entry.attr;
                 let handle = nfs::post_op_fh3::handle(context.vfs.id_to_fh(entry.fileid));
 
@@ -1141,6 +1186,11 @@ pub async fn nfsproc3_readdir(
             dir_attr.serialize(&mut counting_output)?;
             dirversion.serialize(&mut counting_output)?;
             for entry in result.entries {
+                // AppleDouble drop: never advertise `._foo` / .DS_Store
+                if appledouble::enabled() && appledouble::is_ad_name(entry.name.as_ref()) {
+                    trace!("  -- skip AD entry {:?}", entry.name);
+                    continue;
+                }
                 let entry = entry3 {
                     fileid: entry.fileid,
                     name: entry.name,
@@ -1290,6 +1340,20 @@ pub async fn nfsproc3_write(
     // sanity check the length
     if args.data.len() != args.count as usize {
         garbage_args_reply_message(xid).serialize(output)?;
+        return Ok(());
+    }
+
+    // AppleDouble drop: silently discard the write, claim full success
+    if appledouble::is_synthetic_fh(&args.file) {
+        let res = WRITE3resok {
+            file_wcc: nfs::wcc_data::default(),
+            count: args.count,
+            committed: stable_how::FILE_SYNC,
+            verf: [0; nfs::NFS3_WRITEVERFSIZE as usize],
+        };
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3_OK.serialize(output)?;
+        res.serialize(output)?;
         return Ok(());
     }
 
@@ -1489,6 +1553,26 @@ pub async fn nfsproc3_create(
         ctime: dir_attr.ctime,
     });
 
+    // AppleDouble drop: synthesize a void file handle. macOS sees CREATE-OK,
+    // any subsequent WRITE / SETATTR / GETATTR on this fh is handled by the
+    // synthetic-fh short-circuits in the matching handlers. LOOKUP of the
+    // same name returns NOENT (consistent with "no such xattr").
+    if appledouble::enabled() && appledouble::is_ad_name(dirops.name.as_ref()) {
+        debug!("create AD-drop {:?}({:?}) → synthetic fh", xid, dirops.name);
+        let gennum = appledouble::gennum_from_fh(&dirops.dir);
+        let post_dir_attr_after = nfs::post_op_attr::attributes(dir_attr);
+        let wcc = nfs::wcc_data {
+            before: pre_dir_attr,
+            after: post_dir_attr_after,
+        };
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3_OK.serialize(output)?;
+        appledouble::synthetic_post_op_fh(gennum).serialize(output)?;
+        appledouble::synthetic_post_op_attr(context.auth.uid, context.auth.gid).serialize(output)?;
+        wcc.serialize(output)?;
+        return Ok(());
+    }
+
     // Check write and execute permission on parent directory
     if !permissions::can_modify_directory(&context.auth, &dir_attr) {
         debug!(
@@ -1667,6 +1751,14 @@ pub async fn nfsproc3_setattr(
     let mut args = SETATTR3args::default();
     args.deserialize(input)?;
     debug!("nfsproc3_setattr({:?},{:?}) ", xid, args);
+
+    // AppleDouble drop: silently accept setattr on synthetic fh
+    if appledouble::is_synthetic_fh(&args.object) {
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3_OK.serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
+        return Ok(());
+    }
 
     let id = context.vfs.fh_to_id(&args.object);
     // fail if unable to convert file handle
@@ -1929,6 +2021,14 @@ pub async fn nfsproc3_remove(
 
     debug!("nfsproc3_remove({:?}, {:?}) ", xid, dirops);
 
+    // AppleDouble drop: removing a sidecar is a no-op success
+    if appledouble::enabled() && appledouble::is_ad_name(dirops.name.as_ref()) {
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3_OK.serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
+        return Ok(());
+    }
+
     // find the directory with the file
     let dirid = context.vfs.fh_to_id(&dirops.dir);
     if let Err(stat) = dirid {
@@ -2076,6 +2176,19 @@ pub async fn nfsproc3_rename(
         "nfsproc3_rename({:?}, {:?}, {:?}) ",
         xid, fromdirops, todirops
     );
+
+    // AppleDouble drop: any rename involving a sidecar name is a no-op success.
+    // Real sidecars don't exist on disk, so rename has nothing to do.
+    if appledouble::enabled()
+        && (appledouble::is_ad_name(fromdirops.name.as_ref())
+            || appledouble::is_ad_name(todirops.name.as_ref()))
+    {
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3_OK.serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
+        return Ok(());
+    }
 
     // find the from directory
     let from_dirid = context.vfs.fh_to_id(&fromdirops.dir);
